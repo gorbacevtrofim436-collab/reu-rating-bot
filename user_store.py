@@ -64,6 +64,12 @@ class NotificationOutboxItem:
     attempts: int
 
 
+@dataclass(frozen=True)
+class PendingSyncJob:
+    credentials: StoredCredentials
+    notify_changes: bool
+
+
 class UserStore:
     """SQLite persistence for the VPS deployment.
 
@@ -120,6 +126,9 @@ class UserStore:
             if 2 not in applied:
                 self._migration_2_reliable_notifications(connection)
                 connection.execute("INSERT INTO schema_migrations (version) VALUES (2)")
+            if 3 not in applied:
+                self._migration_3_sync_retry_modes(connection)
+                connection.execute("INSERT INTO schema_migrations (version) VALUES (3)")
 
     def _migration_1_existing_schema(self, connection: sqlite3.Connection) -> None:
         connection.executescript(
@@ -259,6 +268,9 @@ class UserStore:
             FROM schedule_snapshots
             """
         )
+
+    def _migration_3_sync_retry_modes(self, connection: sqlite3.Connection) -> None:
+        self._ensure_column(connection, "rea_sync_jobs", "notify_changes", "INTEGER NOT NULL DEFAULT 0")
 
     @staticmethod
     def _ensure_column(connection: sqlite3.Connection, table: str, column: str, definition: str) -> None:
@@ -770,37 +782,53 @@ class UserStore:
                 (next_attempt, _limit_text(error_message), notification_id),
             )
 
-    def schedule_sync_retry(self, telegram_user_id: int, error_message: str | None = None) -> None:
+    def schedule_sync_retry(
+        self,
+        telegram_user_id: int,
+        error_message: str | None = None,
+        *,
+        notify_changes: bool = False,
+    ) -> None:
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT attempts FROM rea_sync_jobs WHERE telegram_user_id = ?",
+                "SELECT attempts, notify_changes FROM rea_sync_jobs WHERE telegram_user_id = ?",
                 (telegram_user_id,),
             ).fetchone()
             attempts = int(row[0]) + 1 if row else 1
+            notify_changes_value = int(notify_changes or bool(row and row[1]))
             delay_seconds = min(300 * (2 ** min(attempts - 1, 4)), 3600)
             next_attempt = _timestamp(datetime.now(timezone.utc) + timedelta(seconds=delay_seconds))
             connection.execute(
                 """
-                INSERT INTO rea_sync_jobs (telegram_user_id, attempts, next_attempt_at, last_error)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO rea_sync_jobs (
+                    telegram_user_id, attempts, next_attempt_at, last_error, notify_changes
+                )
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(telegram_user_id) DO UPDATE SET
                     attempts = excluded.attempts,
                     next_attempt_at = excluded.next_attempt_at,
                     last_error = excluded.last_error,
+                    notify_changes = excluded.notify_changes,
                     updated_at = CURRENT_TIMESTAMP
                 """,
-                (telegram_user_id, attempts, next_attempt, _limit_text(error_message)),
+                (
+                    telegram_user_id,
+                    attempts,
+                    next_attempt,
+                    _limit_text(error_message),
+                    notify_changes_value,
+                ),
             )
 
     def mark_sync_completed(self, telegram_user_id: int) -> None:
         with self._connect() as connection:
             connection.execute("DELETE FROM rea_sync_jobs WHERE telegram_user_id = ?", (telegram_user_id,))
 
-    def list_due_sync_credentials(self, limit: int = 20) -> list[StoredCredentials]:
+    def list_due_sync_jobs(self, limit: int = 20) -> list[PendingSyncJob]:
         with self._connect() as connection:
             rows = connection.execute(
                 """
-                SELECT c.telegram_user_id, c.rea_login, c.rea_password_encrypted
+                SELECT c.telegram_user_id, c.rea_login, c.rea_password_encrypted, j.notify_changes
                 FROM rea_sync_jobs AS j
                 JOIN rea_credentials AS c ON c.telegram_user_id = j.telegram_user_id
                 WHERE j.next_attempt_at <= CURRENT_TIMESTAMP
@@ -809,7 +837,15 @@ class UserStore:
                 """,
                 (limit,),
             ).fetchall()
-        return self._decrypt_credentials(rows)
+        credentials_by_id = {
+            item.telegram_user_id: item
+            for item in self._decrypt_credentials(row[:3] for row in rows)
+        }
+        return [
+            PendingSyncJob(credentials_by_id[int(row[0])], bool(row[3]))
+            for row in rows
+            if int(row[0]) in credentials_by_id
+        ]
 
     def delete_credentials(self, telegram_user_id: int) -> None:
         with self._connect() as connection:

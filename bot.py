@@ -2263,6 +2263,12 @@ async def check_user_rating_and_schedule_changes(bot: Bot, credentials: StoredCr
             result_status="fetch_failed",
             error_message=str(exc),
         )
+        await asyncio.to_thread(
+            _store().schedule_sync_retry,
+            telegram_user_id,
+            str(exc),
+            notify_changes=True,
+        )
         return False
     except Exception as exc:
         logging.exception("Monitor login failed for user_id=%s", telegram_user_id)
@@ -2278,6 +2284,12 @@ async def check_user_rating_and_schedule_changes(bot: Bot, credentials: StoredCr
             result_status="failed",
             error_message=str(exc),
         )
+        await asyncio.to_thread(
+            _store().schedule_sync_retry,
+            telegram_user_id,
+            str(exc),
+            notify_changes=True,
+        )
         return False
 
     await process_user_rating_changes(bot, telegram_user_id, rating_html)
@@ -2287,6 +2299,12 @@ async def check_user_rating_and_schedule_changes(bot: Bot, credentials: StoredCr
             event_type="schedule_monitor",
             result_status="fetch_failed",
             error_message=schedule_error or "Не удалось получить расписание.",
+        )
+        await asyncio.to_thread(
+            _store().schedule_sync_retry,
+            telegram_user_id,
+            schedule_error or "Не удалось получить расписание.",
+            notify_changes=True,
         )
         return True
 
@@ -2552,9 +2570,15 @@ async def run_pending_sync_once() -> None:
     store = UserStore()
     bot = Bot(token=get_bot_token())
     try:
-        credentials = await asyncio.to_thread(_store().list_due_sync_credentials, 20)
-        logging.info("Pending sync cycle started for %s users", len(credentials))
-        for item in credentials:
+        jobs = await asyncio.to_thread(_store().list_due_sync_jobs, 20)
+        logging.info("Pending sync cycle started for %s users", len(jobs))
+        for job in jobs:
+            item = job.credentials
+            if job.notify_changes:
+                await check_user_rating_and_schedule_changes(bot, item)
+                await asyncio.sleep(max(_env_float("SYNC_RETRY_USER_DELAY_SECONDS", 10.0), 0.0))
+                continue
+
             status = await refresh_user_cache_if_available(
                 item.telegram_user_id,
                 item,

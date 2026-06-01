@@ -90,6 +90,12 @@ class StoreTestCase(unittest.TestCase):
             }
         self.assertIn("announcements_enabled", columns)
         self.assertIn("active", columns)
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            sync_columns = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(rea_sync_jobs)")
+            }
+        self.assertIn("notify_changes", sync_columns)
 
         store.replace_rating_snapshots(
             telegram_user_id=1,
@@ -145,6 +151,24 @@ class StoreTestCase(unittest.TestCase):
         self.assertTrue(store.notifications_enabled(1))
         store.set_notifications_enabled(1, False)
         self.assertFalse(UserStore().notifications_enabled(1))
+
+    def test_sync_retry_can_preserve_notification_baseline(self) -> None:
+        store = UserStore()
+        store.save_credentials(
+            telegram_user_id=1,
+            rea_login="Test.User",
+            rea_password="secret",
+        )
+        store.schedule_sync_retry(1, "temporary", notify_changes=True)
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            connection.execute(
+                "UPDATE rea_sync_jobs SET next_attempt_at = CURRENT_TIMESTAMP"
+            )
+            connection.commit()
+        jobs = store.list_due_sync_jobs()
+        self.assertEqual(len(jobs), 1)
+        self.assertTrue(jobs[0].notify_changes)
+        self.assertEqual(jobs[0].credentials.login, "Test.User")
 
 
 class ParserTestCase(unittest.TestCase):
@@ -210,6 +234,38 @@ class BotUtilityTestCase(unittest.TestCase):
 
         asyncio.run(apply_total("34"))
         self.assertEqual(len(bot.store.list_due_notifications()), 1)
+
+    def test_monitor_failure_schedules_notification_safe_retry(self) -> None:
+        import bot
+        from rating_client import RatingFetchError
+
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        os.environ["BOT_DB_PATH"] = str(Path(temp_dir.name) / "bot.sqlite3")
+        os.environ["BOT_CREDENTIAL_KEY"] = Fernet.generate_key().decode()
+        bot.store = UserStore()
+        credentials = bot.StoredCredentials(1, "Test.User", "secret")
+        bot.store.save_credentials(
+            telegram_user_id=credentials.telegram_user_id,
+            rea_login=credentials.login,
+            rea_password=credentials.password,
+        )
+
+        with patch.object(
+            bot,
+            "fetch_rating_and_schedule_html_once",
+            side_effect=RatingFetchError("temporary"),
+        ):
+            completed = asyncio.run(
+                bot.check_user_rating_and_schedule_changes(SimpleNamespace(), credentials)
+            )
+
+        self.assertFalse(completed)
+        with closing(sqlite3.connect(Path(temp_dir.name) / "bot.sqlite3")) as connection:
+            row = connection.execute(
+                "SELECT notify_changes FROM rea_sync_jobs WHERE telegram_user_id = 1"
+            ).fetchone()
+        self.assertEqual(row, (1,))
 
     def test_rating_menu_answers_from_sqlite_without_site_request(self) -> None:
         import bot

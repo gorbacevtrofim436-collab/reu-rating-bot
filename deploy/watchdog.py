@@ -59,18 +59,15 @@ def _latest_monitor_state() -> tuple[float | None, int]:
     if row is None:
         return None, 0
     with closing(sqlite3.connect(DATABASE_PATH)) as connection:
-        failure_count = connection.execute(
+        pending_retry_count = connection.execute(
             """
             SELECT COUNT(*)
-            FROM bot_events
-            WHERE id > ?
-              AND event_type IN ('rating_monitor', 'schedule_monitor')
-              AND result_status IN ('fetch_failed', 'failed', 'parse_failed')
+            FROM rea_sync_jobs
+            WHERE notify_changes = 1
             """,
-            (row[0],),
         ).fetchone()[0]
     created_at = datetime.fromisoformat(str(row[1])).replace(tzinfo=timezone.utc)
-    return time.time() - created_at.timestamp(), int(failure_count)
+    return time.time() - created_at.timestamp(), int(pending_retry_count)
 
 
 def _latest_backup_age_seconds() -> float | None:
@@ -97,32 +94,35 @@ def _send_admin(text: str) -> None:
 
 
 def main() -> None:
-    failures: list[str] = []
+    critical_failures: list[str] = []
+    warnings: list[str] = []
     if not _service_is_active():
-        failures.append("polling-сервис не активен")
+        critical_failures.append("polling-сервис не активен")
     try:
         if not _telegram_request("getMe").get("ok"):
-            failures.append("Telegram API вернул ошибку")
+            critical_failures.append("Telegram API вернул ошибку")
     except Exception as exc:
-        failures.append(f"нет связи с Telegram API: {type(exc).__name__}")
+        critical_failures.append(f"нет связи с Telegram API: {type(exc).__name__}")
 
-    monitor_age, monitor_failure_count = _latest_monitor_state()
+    monitor_age, pending_monitor_retries = _latest_monitor_state()
     if monitor_age is None or monitor_age > 3 * 60 * 60:
-        failures.append("почасовой монитор давно не завершался")
-    if monitor_failure_count >= 2:
-        failures.append(
-            f"последняя проверка ЛКС завершилась ошибками: {monitor_failure_count}"
+        critical_failures.append("почасовой монитор давно не завершался")
+    if pending_monitor_retries:
+        warnings.append(
+            f"ожидают повторной проверки аккаунты ЛКС: {pending_monitor_retries}"
         )
     backup_age = _latest_backup_age_seconds()
     if backup_age is None or backup_age > 36 * 60 * 60:
-        failures.append("нет свежей резервной копии SQLite")
+        critical_failures.append("нет свежей резервной копии SQLite")
 
-    status = "\n".join(failures) if failures else "ok"
+    issues = critical_failures + warnings
+    status = "\n".join(issues) if issues else "ok"
     previous_status = _read_previous_status()
     if status != previous_status:
-        if failures:
+        if issues:
             try:
-                _send_admin("Watchdog бота обнаружил проблему:\n- " + "\n- ".join(failures))
+                prefix = "Watchdog бота обнаружил проблему:" if critical_failures else "Watchdog бота: предупреждение."
+                _send_admin(prefix + "\n- " + "\n- ".join(issues))
             except Exception:
                 pass
         elif previous_status:
@@ -133,11 +133,11 @@ def main() -> None:
     _save_status(status)
 
     try:
-        _ping_healthchecks("/fail" if failures else "")
+        _ping_healthchecks("/fail" if critical_failures else "")
     except Exception:
         pass
-    if failures:
-        raise SystemExit(status)
+    if critical_failures:
+        raise SystemExit("\n".join(critical_failures))
 
 
 if __name__ == "__main__":

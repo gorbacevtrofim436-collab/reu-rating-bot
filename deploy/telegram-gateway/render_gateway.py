@@ -42,14 +42,13 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(404, b"not found", "text/plain")
             return
         try:
-            length = int(self.headers.get("Content-Length", "0"))
+            body = self.read_body() if self.command == "POST" else None
         except ValueError:
             self.reply(400, b"bad request", "text/plain")
             return
-        if length < 0 or length > MAX_BODY:
+        except OverflowError:
             self.reply(413, b"request too large", "text/plain")
             return
-        body = self.rfile.read(length) if self.command == "POST" else None
         url = "https://api.telegram.org" + api_path + ("?" + path.query if path.query else "")
         headers = {}
         if self.headers.get("Content-Type"):
@@ -62,6 +61,43 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(error.code, error.read(), error.headers.get("Content-Type", "application/json"))
         except (OSError, TimeoutError):
             self.reply(502, b'{"ok":false,"description":"upstream unavailable"}', "application/json")
+
+    def read_body(self):
+        transfer = self.headers.get("Transfer-Encoding", "").lower().strip()
+        if transfer:
+            if transfer != "chunked" or self.headers.get("Content-Length"):
+                raise ValueError("unsupported transfer encoding")
+            chunks, total = [], 0
+            while True:
+                line = self.rfile.readline(128)
+                if not line.endswith(b"\r\n"):
+                    raise ValueError("invalid chunk")
+                size = int(line.split(b";", 1)[0].strip(), 16)
+                if size < 0:
+                    raise ValueError("invalid chunk")
+                if size == 0:
+                    while True:
+                        trailer = self.rfile.readline(8192)
+                        if trailer == b"\r\n":
+                            return b"".join(chunks)
+                        if not trailer or not trailer.endswith(b"\r\n"):
+                            raise ValueError("invalid trailer")
+                total += size
+                if total > MAX_BODY:
+                    raise OverflowError("request too large")
+                chunk = self.rfile.read(size)
+                if len(chunk) != size or self.rfile.read(2) != b"\r\n":
+                    raise ValueError("invalid chunk body")
+                chunks.append(chunk)
+        length = int(self.headers.get("Content-Length", "0"))
+        if length < 0:
+            raise ValueError("invalid length")
+        if length > MAX_BODY:
+            raise OverflowError("request too large")
+        body = self.rfile.read(length)
+        if len(body) != length:
+            raise ValueError("incomplete body")
+        return body
 
     def reply(self, status, body, content_type):
         self.send_response(status)

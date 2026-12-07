@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 ROUTE_KEY = os.environ.get("GATEWAY_ROUTE_KEY", "")
 MAX_BODY = 20 * 1024 * 1024
 API_PATH = re.compile(r"/bot[0-9]+:[A-Za-z0-9_-]+/[A-Za-z][A-Za-z0-9]*\Z")
+FILE_PATH = re.compile(r"/file/bot[0-9]+:[A-Za-z0-9_-]+/[A-Za-z0-9_./-]+\Z")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -36,7 +37,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(404, b"not found", "text/plain")
             return
         api_path = "/" + parts[2]
-        if not API_PATH.fullmatch(api_path):
+        is_file = self.command == "GET" and FILE_PATH.fullmatch(api_path) and ".." not in api_path.split("/")
+        if not API_PATH.fullmatch(api_path) and not is_file:
             self.reply(404, b"not found", "text/plain")
             return
         try:
